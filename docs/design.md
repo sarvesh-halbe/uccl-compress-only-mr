@@ -23,6 +23,7 @@ Both calls share engine initialization, `make_compress_ctx()` and
 cache miss, the NIC driver.
 
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 22, "padding": 6, "useMaxWidth": false}}}%%
 flowchart TD
     A["reg() / reg_compress_only()"] --> B{"engine_initialized_?"}
     B -- no --> C["get_dev_idx, PCI bus id<br/>initialize_engine()"]
@@ -64,6 +65,7 @@ In the full diagram, red nodes run **only in `reg()`**: that work is what `reg_c
 ## 2. What each handle holds
 
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "class": {"useMaxWidth": false}}}%%
 classDiagram
     class P2PMhandle {
         MRArray mr_array
@@ -103,6 +105,7 @@ Consequences for a `compress_only` handle, enforced in
 ## 3. Deregistration and MR lifetime
 
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "sequence": {"actorMargin": 24, "boxMargin": 6, "messageMargin": 18, "noteMargin": 6, "width": 120, "height": 40, "useMaxWidth": false}}}%%
 sequenceDiagram
     autonumber
     participant App as Python caller
@@ -142,6 +145,7 @@ registration every time. The benchmark's `cold-same` scenario relies on this.
 ## 4. Benchmark design
 
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 22, "padding": 6, "useMaxWidth": false}}}%%
 flowchart LR
     subgraph setup["Setup (not timed)"]
         S1["check compression env<br/>STRATEGY, MIN_COMPRESS_BYTES,<br/>COMPRESS_BUFFER_BYTES"] --> S2["warm-up: one reg() and one<br/>reg_compress_only()<br/>initializes the engine"]
@@ -187,6 +191,7 @@ iterations discarded, API order randomized per iteration to avoid ordering bias.
 and after keeps an empty MR list from passing as evidence.
 
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 22, "padding": 6, "useMaxWidth": false}}}%%
 flowchart TD
     V0["rdma resource show mr available?"] -- no --> INC["INCONCLUSIVE"]
     V0 -- yes --> V1["positive control #1<br/>reg(): new MRs of size bytes for this pid?"]
