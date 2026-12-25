@@ -10,6 +10,11 @@ difference.
 > [#1058](https://github.com/uccl-project/uccl/pull/1058). For how to run the
 > benchmark and the current status of results, see the [README](../README.md).
 
+![Where reg() and reg_compress_only() split](call-paths.svg)
+
+Each section below starts with a short explanation. The detailed diagrams are
+folded; click the ▸ line under a section to open one.
+
 ---
 
 ## 1. Call paths
@@ -17,6 +22,9 @@ difference.
 Both calls share engine initialization, `make_compress_ctx()` and
 `prepare_compress_ctx()`. Only `reg()` continues into the MR cache and, on a
 cache miss, the NIC driver.
+
+<details>
+<summary>Full call-path diagram: every step of both calls</summary>
 
 ```mermaid
 flowchart TD
@@ -53,11 +61,16 @@ flowchart TD
     class A,B,C,D,G,I,Z shared;
 ```
 
-Red nodes run **only in `reg()`**: that work is what `reg_compress_only()` saves.
+</details>
+
+In the full diagram, red nodes run **only in `reg()`**: that work is what `reg_compress_only()` saves.
 
 ---
 
 ## 2. What each handle holds
+
+<details>
+<summary>Diagram: fields of each handle</summary>
 
 ```mermaid
 classDiagram
@@ -87,6 +100,8 @@ classDiagram
     P2PMhandle <|-- compress_only_handle
 ```
 
+</details>
+
 Consequences for a `compress_only` handle, enforced in
 `compress_only_send_rejected()` (`endpoint_wrapper.h`):
 
@@ -97,6 +112,9 @@ Consequences for a `compress_only` handle, enforced in
 ---
 
 ## 3. Deregistration and MR lifetime
+
+<details>
+<summary>Sequence diagram: register and deregister, with and without an MR</summary>
 
 ```mermaid
 sequenceDiagram
@@ -129,6 +147,8 @@ sequenceDiagram
     EP-->>App: true
 ```
 
+</details>
+
 Because `dereg()` drops the cache entry once its refcount reaches zero, calling
 `reg()` then `dereg()` in a loop on the **same** buffer pays for driver
 registration every time. The benchmark's `cold-same` scenario relies on this.
@@ -136,6 +156,9 @@ registration every time. The benchmark's `cold-same` scenario relies on this.
 ---
 
 ## 4. Benchmark design
+
+<details>
+<summary>Diagram: benchmark setup, scenarios, timing and outputs</summary>
 
 ```mermaid
 flowchart LR
@@ -165,6 +188,8 @@ flowchart LR
     loop --> out
 ```
 
+</details>
+
 | Scenario     | `reg()` MR-cache behaviour | What it shows                                    |
 |--------------|----------------------------|--------------------------------------------------|
 | `cold-same`  | miss every iteration       | full driver registration cost, same address      |
@@ -181,6 +206,9 @@ iterations discarded, API order randomized per iteration to avoid ordering bias.
 `--mode verify` uses `rdma -j resource show mr` to check, without timing, that
 `reg_compress_only()` adds no MR for the user buffer. A positive control before
 and after keeps an empty MR list from passing as evidence.
+
+<details>
+<summary>Flowchart: how verify mode decides PASS, FAIL or INCONCLUSIVE</summary>
 
 ```mermaid
 flowchart TD
@@ -199,5 +227,7 @@ flowchart TD
     classDef meh fill:#fff4d6,stroke:#c99a06,color:#000;
     class PASS ok; class FAIL bad; class INC meh;
 ```
+
+</details>
 
 Exit codes: `0` PASS, `1` FAIL, `2` INCONCLUSIVE.

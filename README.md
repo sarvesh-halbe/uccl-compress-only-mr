@@ -51,6 +51,8 @@ existing `reg()` path is untouched.
 - **Regression test.** `p2p/tests/test_reg_compress_only.py` covers a
   successful compressed transfer and the rejection case.
 
+![Where reg() and reg_compress_only() split](docs/call-paths.svg)
+
 The full diff is in [`upstream/pr-1058.patch`](upstream/pr-1058.patch). The
 diagrams in [`docs/design.md`](docs/design.md) show where the two call paths
 split, what each handle holds, and how MR lifetime differs.
