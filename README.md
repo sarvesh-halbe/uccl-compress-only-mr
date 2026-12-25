@@ -29,7 +29,7 @@ that MR, yet the caller paid for creating it and keeping it pinned.
 For a buffer that is only ever sent compressed (for example a large bf16
 tensor), that registration is pure overhead.
 
-## What I changed
+## What I changed ([See the full architecture and design notes →](docs/design.md))
 
 A second registration call, `Endpoint.reg_compress_only()`, that prepares the
 compression context for a buffer **without** creating an MR for it. The
@@ -52,10 +52,6 @@ existing `reg()` path is untouched.
   successful compressed transfer and the rejection case.
 
 ![Where reg() and reg_compress_only() split](docs/call-paths.svg)
-
-**[See the full architecture and design notes →](docs/design.md)**
-Every step of both call paths, what each handle holds, how MR lifetime differs,
-and how the benchmark is built.
 
 The full diff is in [`upstream/pr-1058.patch`](upstream/pr-1058.patch).
 
