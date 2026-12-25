@@ -1,0 +1,689 @@
+From 2bee6869051a132c04ae77a69f01ee5730dc7c45 Mon Sep 17 00:00:00 2001
+From: Sarveshgif <162399956+Sarveshgif@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 03:39:19 -0700
+Subject: [PATCH] Add compression-only MR registration (#1058)
+
+* Add compression-only MR registration
+
+* Add compression-only MR regression test
+
+* Fix formatting for compression-only MR registration
+
+---------
+
+Co-authored-by: JaceLau <jacelau@outlook.com>
+---
+ p2p/endpoint_wrapper.h              |  47 +++++++
+ p2p/engine.cc                       |  93 +++++++++++++
+ p2p/engine.h                        |  12 ++
+ p2p/engine_api.cc                   |  16 +++
+ p2p/rdma/rdma_connection.cc         |  49 +++++--
+ p2p/rdma/rdma_connection.h          |   6 +
+ p2p/rdma/rdma_endpoint.cc           |   7 +-
+ p2p/rdma/rdma_endpoint.h            |   5 +
+ p2p/tests/test_reg_compress_only.py | 207 ++++++++++++++++++++++++++++
+ p2p/util/common.h                   |   2 +
+ 10 files changed, 428 insertions(+), 16 deletions(-)
+ create mode 100644 p2p/tests/test_reg_compress_only.py
+
+diff --git a/p2p/endpoint_wrapper.h b/p2p/endpoint_wrapper.h
+index fb2d51ba..4b33be7b 100644
+--- a/p2p/endpoint_wrapper.h
++++ b/p2p/endpoint_wrapper.h
+@@ -45,10 +45,30 @@ struct PooledSendBundle {
+       : req(std::shared_ptr<RegMemBlock>(), std::shared_ptr<RemoteMemInfo>()) {}
+ };
+ 
++// A compress_only handle has no user MR: it may only be used as the exact
++// registered source of a write.
++static inline bool compress_only_send_rejected(P2PMhandle const* local_mh,
++                                               void const* src, size_t size,
++                                               UcclRequest const* ureq) {
++  if (likely(!local_mh->compress_only)) return false;
++  if (ureq->type == ReqType::ReqRead) {
++    UCCL_LOG(ERROR) << "compress_only handle cannot be a read destination";
++    return true;
++  }
++  if (src != local_mh->registered_addr || size != local_mh->registered_len) {
++    UCCL_LOG(ERROR) << "compress_only handle must send exactly the buffer "
++                       "passed to reg_compress_only";
++    return true;
++  }
++  return false;
++}
++
+ static inline int set_request(std::shared_ptr<RDMAEndpoint> const& obj,
+                               Conn* conn, P2PMhandle* local_mh, void* src,
+                               size_t size, FifoItem const& slot_item,
+                               UcclRequest* ureq) {
++  if (compress_only_send_rejected(local_mh, src, size, ureq))
++    return SendConnection::kPostError;
+   auto bundle = std::make_shared<PooledSendBundle>();
+ 
+   bundle->remote_mem_obj.addr = slot_item.addr;
+@@ -67,6 +87,7 @@ static inline int set_request(std::shared_ptr<RDMAEndpoint> const& obj,
+   bundle->req.remote_mem =
+       std::shared_ptr<RemoteMemInfo>(bundle, &bundle->remote_mem_obj);
+   bundle->req.compress_ctx = local_mh->compress_ctx;
++  bundle->req.compress_only = local_mh->compress_only;
+   bundle->req.to_peer_id = conn->uccl_conn_id_.peer_id;
+   bundle->req.send_type =
+       (ureq->type == ReqType::ReqRead) ? SendType::Read : SendType::Write;
+@@ -88,6 +109,8 @@ static inline int set_request_on_group(SendConnection* send_group, Conn* conn,
+                                        P2PMhandle* local_mh, void* src,
+                                        size_t size, FifoItem const& slot_item,
+                                        UcclRequest* ureq) {
++  if (compress_only_send_rejected(local_mh, src, size, ureq))
++    return SendConnection::kPostError;
+   auto bundle = std::make_shared<PooledSendBundle>();
+ 
+   bundle->remote_mem_obj.addr = slot_item.addr;
+@@ -105,6 +128,7 @@ static inline int set_request_on_group(SendConnection* send_group, Conn* conn,
+   bundle->req.remote_mem =
+       std::shared_ptr<RemoteMemInfo>(bundle, &bundle->remote_mem_obj);
+   bundle->req.compress_ctx = local_mh->compress_ctx;
++  bundle->req.compress_only = local_mh->compress_only;
+   bundle->req.to_peer_id = conn->uccl_conn_id_.peer_id;
+   bundle->req.send_type =
+       (ureq->type == ReqType::ReqRead) ? SendType::Read : SendType::Write;
+@@ -215,6 +239,29 @@ inline bool uccl_regmr(GenericEndpoint const& ep, void* data, size_t len,
+       ep);
+ }
+ 
++// Prepare only the compression context for `data`; no user MR is registered.
++// Supported on RDMA endpoints only.
++inline bool uccl_prepare_compress_ctx(GenericEndpoint const& ep, void* data,
++                                      size_t len, CompressCtx compress_ctx) {
++  return std::visit(
++      [&](auto const& s) -> bool {
++        using T = std::decay_t<decltype(*s)>;
++        if constexpr (std::is_same_v<T, NCCLEndpoint> ||
++                      std::is_same_v<T, CxiEndpoint>) {
++          (void)s;
++          (void)data;
++          (void)len;
++          (void)compress_ctx;
++          return false;
++        } else {
++          if (!data) return false;
++          s->prepare_compress_ctx(data, len, compress_ctx);
++          return true;
++        }
++      },
++      ep);
++}
++
+ inline bool uccl_poll_ureq_once(GenericEndpoint const& ep, UcclRequest* ureq) {
+   return std::visit(
+       [&](auto const& s) -> bool {
+diff --git a/p2p/engine.cc b/p2p/engine.cc
+index f700fa7f..5209c411 100644
+--- a/p2p/engine.cc
++++ b/p2p/engine.cc
+@@ -646,6 +646,44 @@ bool Endpoint::reg(void const* data, size_t size, uint64_t& mr_id,
+   return true;
+ }
+ 
++bool Endpoint::reg_compress_only(void const* data, size_t size, uint64_t& mr_id,
++                                 FloatType float_type) {
++  mr_id = next_mr_id_.fetch_add(1);
++
++  if (!engine_initialized_) {
++    int idx = uccl::get_dev_idx((void*)data);
++    if (idx != -1) {
++      local_gpu_idx_ = idx;
++    } else {
++      local_gpu_idx_ = 0;
++    }
++    // Get PCI Bus ID for cross-process identity
++    char bdf_buf[64];
++    GPU_RT_CHECK(
++        gpuDeviceGetPCIBusId(bdf_buf, sizeof(bdf_buf), local_gpu_idx_));
++    gpu_bus_id_ = uccl::normalize_pci_bus_id(bdf_buf);
++    initialize_engine();
++    engine_initialized_ = true;
++  }
++
++  P2PMhandle* mhandle = new P2PMhandle();
++  mhandle->compress_ctx = make_compress_ctx(float_type);
++  mhandle->compress_only = true;
++  mhandle->registered_addr = data;
++  mhandle->registered_len = size;
++  if (!uccl_prepare_compress_ctx(ep_, const_cast<void*>(data), size,
++                                 mhandle->compress_ctx)) {
++    delete mhandle;
++    return false;
++  }
++  {
++    std::unique_lock<std::shared_mutex> lock(mr_mu_);
++    mr_id_to_mr_[mr_id] = new MR{mr_id, mhandle};
++  }
++
++  return true;
++}
++
+ bool Endpoint::regv(std::vector<void const*> const& data_v,
+                     std::vector<size_t> const& size_v,
+                     std::vector<uint64_t>& mr_id_v) {
+@@ -738,6 +776,11 @@ bool Endpoint::read(uint64_t conn_id, uint64_t mr_id, void* dst, size_t size,
+     std::cerr << "[read] Error: Invalid mr_id " << mr_id << std::endl;
+     return false;
+   }
++  if (unlikely(mhandle->compress_only)) {
++    std::cerr << "[read] Error: compress_only mr_id " << mr_id
++              << " cannot be a read destination" << std::endl;
++    return false;
++  }
+ 
+   UcclRequest ureq = {};
+   FifoItem curr_slot_item = slot_item;
+@@ -780,6 +823,11 @@ bool Endpoint::read_async(uint64_t conn_id, uint64_t mr_id, void* dst,
+       std::cerr << "[read_async] Error: Invalid mr_id " << mr_id << std::endl;
+       return false;
+     }
++    if (unlikely(mhandle->compress_only)) {
++      std::cerr << "[read_async] Error: compress_only mr_id " << mr_id
++                << " cannot be a read destination" << std::endl;
++      return false;
++    }
+ 
+     UcclRequest ureq = {};
+     FifoItem curr_slot_item = slot_item;
+@@ -801,6 +849,14 @@ bool Endpoint::read_async(uint64_t conn_id, uint64_t mr_id, void* dst,
+     return true;
+   }
+ 
++  {
++    P2PMhandle* mhandle = get_mhandle(mr_id);
++    if (unlikely(mhandle != nullptr && mhandle->compress_only)) {
++      std::cerr << "[read_async] Error: compress_only mr_id " << mr_id
++                << " cannot be a read destination" << std::endl;
++      return false;
++    }
++  }
+   auto task_ptr =
+       create_net_task(conn_id, mr_id, TaskType::READ_NET, dst, size, slot_item);
+   if (unlikely(task_ptr == nullptr)) {
+@@ -841,6 +897,11 @@ bool Endpoint::readv(uint64_t conn_id, std::vector<uint64_t> const& mr_id_v,
+       std::cerr << "[readv] Error: Invalid mr_id " << mr_id_v[i] << std::endl;
+       return false;
+     }
++    if (unlikely(mhandle_v[i]->compress_only)) {
++      std::cerr << "[readv] Error: compress_only mr_id " << mr_id_v[i]
++                << " cannot be a read destination" << std::endl;
++      return false;
++    }
+   }
+ 
+   // Enable doorbell-batched posting for the duration of this call.
+@@ -1189,6 +1250,26 @@ bool Endpoint::writev(uint64_t conn_id, std::vector<uint64_t> const& mr_id_v,
+   SendConnection* send_group =
+       uccl_resolve_send_group(ep_, conn->uccl_conn_id_.peer_id);
+ 
++  // Validate every compress_only iov before posting anything: it must send
++  // exactly its registered buffer and be guaranteed to take the compression
++  // path (it has no user MR to fall back on).
++  for (size_t i = 0; i < num_iovs; ++i) {
++    P2PMhandle const* mh = mhandle_v[i];
++    if (likely(!mh->compress_only)) continue;
++    if (src_v[i] != mh->registered_addr || size_v[i] != mh->registered_len) {
++      std::cerr << "[writev] Error: compress_only mr_id " << mr_id_v[i]
++                << " must send exactly its registered buffer" << std::endl;
++      return false;
++    }
++    if (send_group == nullptr ||
++        !send_group->will_compress_write(SendType::Write, size_v[i],
++                                         mh->compress_ctx)) {
++      std::cerr << "[writev] Error: compress_only mr_id " << mr_id_v[i]
++                << " would not take the compression path" << std::endl;
++      return false;
++    }
++  }
++
+   if (send_group != nullptr && raw_one_sided_batch_eligible(size_v, num_iovs) &&
+       send_group->can_use_raw_one_sided_batch(
+           SendType::Write, max_iov_bytes(size_v, num_iovs))) {
+@@ -1316,6 +1397,12 @@ bool Endpoint::advertise(uint64_t mr_id, void* addr, size_t len,
+     std::cerr << "[advertise] Error: Invalid mr_id " << mr_id << std::endl;
+     return false;
+   }
++  if (unlikely(mhandle->compress_only)) {
++    std::cerr << "[advertise] Error: compress_only mr_id " << mr_id
++              << " cannot be advertised as a write/read destination"
++              << std::endl;
++    return false;
++  }
+   if (prepare_fifo_metadata(ep_, mhandle, addr, len, out_buf) == -1)
+     return false;
+   return true;
+@@ -1333,6 +1420,12 @@ bool Endpoint::advertisev(std::vector<uint64_t> mr_id_v,
+                 << std::endl;
+       return false;
+     }
++    if (unlikely(mhandles[i]->compress_only)) {
++      std::cerr << "[advertisev] Error: compress_only mr_id " << mr_id_v[i]
++                << " cannot be advertised as a write/read destination"
++                << std::endl;
++      return false;
++    }
+   }
+ 
+   for (size_t i = 0; i < num_iovs; ++i) {
+diff --git a/p2p/engine.h b/p2p/engine.h
+index d58c4a8a..d248f7ca 100644
+--- a/p2p/engine.h
++++ b/p2p/engine.h
+@@ -52,6 +52,13 @@ struct P2PMhandle {
+   CompressCtx compress_ctx;
+   std::vector<MrCacheHandleRef> cache_refs;
+   std::shared_ptr<CxiMemoryRegion> cxi_region;
++  // True when only the compression context was prepared and no user-buffer MR
++  // was registered (mr_array/cache_refs are empty).
++  bool compress_only = false;
++  // Buffer passed to reg_compress_only(); sends on a compress_only handle must
++  // use exactly this address and length.
++  void const* registered_addr = nullptr;
++  size_t registered_len = 0;
+ };
+ 
+ struct MR {
+@@ -302,6 +309,11 @@ class Endpoint {
+   bool reg(void const* data, size_t size, uint64_t& mr_id,
+            FloatType float_type = FloatType::kFloat32);
+ 
++  /* Prepare only the compression context for `data` (RDMA only); no user MR is
++   * registered. The returned mr_id refers to a compress_only P2PMhandle. */
++  bool reg_compress_only(void const* data, size_t size, uint64_t& mr_id,
++                         FloatType float_type = FloatType::kFloat32);
++
+   bool regv(std::vector<void const*> const& data_v,
+             std::vector<size_t> const& size_v, std::vector<uint64_t>& mr_id_v);
+   bool dereg(uint64_t mr_id);
+diff --git a/p2p/engine_api.cc b/p2p/engine_api.cc
+index 0231c15c..3b5a8ccc 100644
+--- a/p2p/engine_api.cc
++++ b/p2p/engine_api.cc
+@@ -292,6 +292,22 @@ NB_MODULE(p2p, m) {
+           },
+           "Register a data buffer", nb::arg("ptr"), nb::arg("size"),
+           nb::arg("floatType") = FloatType::kUndefined)
++      .def(
++          "reg_compress_only",
++          [](Endpoint& self, uint64_t ptr, size_t size, FloatType floatType) {
++            uint64_t mr_id;
++            bool success;
++            {
++              nb::gil_scoped_release release;
++              InsidePythonGuard guard;
++              success = self.reg_compress_only(
++                  reinterpret_cast<void const*>(ptr), size, mr_id, floatType);
++            }
++            return nb::make_tuple(success, mr_id);
++          },
++          "Prepare compression context only (no user MR registered)",
++          nb::arg("ptr"), nb::arg("size"),
++          nb::arg("floatType") = FloatType::kFloat32)
+       .def(
+           "regv",
+           [](Endpoint& self, std::vector<uintptr_t> const& ptrs,
+diff --git a/p2p/rdma/rdma_connection.cc b/p2p/rdma/rdma_connection.cc
+index 2662f135..a7975d26 100644
+--- a/p2p/rdma/rdma_connection.cc
++++ b/p2p/rdma/rdma_connection.cc
+@@ -178,6 +178,30 @@ SendConnection::channels() const {
+ 
+ // ── SendConnection: One-sided transfer ───────────────────────────────────────
+ 
++bool SendConnection::will_compress_write(
++    SendType send_type, size_t msg_size,
++    CompressCtx const& compress_ctx) const {
++  // Size gate first: small messages must not touch compression state or call
++  // Compressor helpers even when compression is configured for the connection.
++  if (msg_size < kMinCompressBytes || send_type != SendType::Write)
++    return false;
++  bool const c_ack = static_cast<bool>(ack_ring_);
++  bool const c_rdb = remote_decompress_buf_.length > 0;
++  bool const c_ctx = static_cast<bool>(compress_ctx);
++  bool const c_ft =
++      c_ctx && (compress_ctx->get_float_type() != FloatType::kUndefined);
++  bool const c_fit =
++      static_cast<uint64_t>(msg_size) <= remote_decompress_buf_.length;
++  return c_ack && c_rdb && c_ctx && c_ft && c_fit &&
++         Compressor::get_instance().should_compress_and_split_first(msg_size);
++}
++
++bool SendConnection::will_compress_write(
++    std::shared_ptr<RDMASendRequest> const& req) const {
++  return will_compress_write(req->send_type, req->local_mem->size,
++                             req->compress_ctx);
++}
++
+ int64_t SendConnection::post_write_or_read(
+     std::shared_ptr<RDMASendRequest> req) {
+   if (unlikely(req->send_type != SendType::Write &&
+@@ -187,6 +211,14 @@ int64_t SendConnection::post_write_or_read(
+     return kPostError;
+   }
+ 
++  // A compress_only request has no user MR, so it must never reach the
++  // uncompressed path below.
++  if (unlikely(req->compress_only && !will_compress_write(req))) {
++    UCCL_LOG(ERROR) << "SendConnection::post_write_or_read - compress_only "
++                       "request would not be compressed";
++    return kPostError;
++  }
++
+   // Enforce CC window before posting
+   if (cc_.enabled()) {
+     size_t inflight_limit_bytes = current_inflight_limit_bytes();
+@@ -200,21 +232,8 @@ int64_t SendConnection::post_write_or_read(
+   int64_t wr_id = tracker_->send_packet(req->get_local_len());
+   req->wr_id = wr_id;
+ 
+-  // Size gate first: small messages must not touch compression state or call
+-  // Compressor helpers even when compression is configured for the connection.
+-  size_t const msg_size = req->local_mem->size;
+-  if (msg_size >= kMinCompressBytes && req->send_type == SendType::Write) {
+-    bool const c_ack = static_cast<bool>(ack_ring_);
+-    bool const c_rdb = remote_decompress_buf_.length > 0;
+-    bool const c_ctx = static_cast<bool>(req->compress_ctx);
+-    bool const c_ft =
+-        c_ctx && (req->compress_ctx->get_float_type() != FloatType::kUndefined);
+-    bool const c_fit =
+-        static_cast<uint64_t>(msg_size) <= remote_decompress_buf_.length;
+-    if (c_ack && c_rdb && c_ctx && c_ft && c_fit &&
+-        Compressor::get_instance().should_compress_and_split_first(msg_size)) {
+-      return compress_write_request_split_first(req);
+-    }
++  if (will_compress_write(req)) {
++    return compress_write_request_split_first(req);
+   }
+ 
+   // Lock-free channel selection + direct pointer.
+diff --git a/p2p/rdma/rdma_connection.h b/p2p/rdma/rdma_connection.h
+index 1a270140..e5cbdbef 100644
+--- a/p2p/rdma/rdma_connection.h
++++ b/p2p/rdma/rdma_connection.h
+@@ -111,6 +111,12 @@ class SendConnection : public RDMAConnection {
+   static constexpr int kPostError = -3;
+   int64_t post_write_or_read(std::shared_ptr<RDMASendRequest> req);
+ 
++  // True iff a write of msg_size bytes with this ctx would take the
++  // split-first compression path in post_write_or_read().
++  bool will_compress_write(SendType send_type, size_t msg_size,
++                           CompressCtx const& compress_ctx) const;
++  bool will_compress_write(std::shared_ptr<RDMASendRequest> const& req) const;
++
+   // max_iov_bytes: largest iov in the batch. Small write batches below
+   // kMinCompressBytes can stay on the raw path even when compression is
+   // enabled.
+diff --git a/p2p/rdma/rdma_endpoint.cc b/p2p/rdma/rdma_endpoint.cc
+index 4753a3e5..ebd7c839 100644
+--- a/p2p/rdma/rdma_endpoint.cc
++++ b/p2p/rdma/rdma_endpoint.cc
+@@ -223,6 +223,11 @@ bool RDMAEndpoint::dereg_mem(std::shared_ptr<RegMemBlock> reg_block) {
+   return true;
+ }
+ 
++void RDMAEndpoint::prepare_compress_ctx(void* const data, size_t const len,
++                                        CompressCtx compress_ctx) {
++  Compressor::get_instance().prepare_split_context(data, len, compress_ctx);
++}
++
+ int RDMAEndpoint::uccl_regmr(void* const data, size_t const len,
+                              MRArray& mr_array,
+                              std::vector<MrCacheHandleRef>& cache_refs,
+@@ -231,7 +236,7 @@ int RDMAEndpoint::uccl_regmr(void* const data, size_t const len,
+     UCCL_LOG(ERROR) << "Error: uccl_regmr called with null data";
+     return -1;
+   }
+-  Compressor::get_instance().prepare_split_context(data, len, compress_ctx);
++  prepare_compress_ctx(data, len, compress_ctx);
+   // Register once per unique RdmaContext to avoid redundant MR
+   // registrations: with DMA-BUF each duplicate consumes a GPU DMA mapping
+   // VA slot; with nvidia_peermem each duplicate re-pins pages under a
+diff --git a/p2p/rdma/rdma_endpoint.h b/p2p/rdma/rdma_endpoint.h
+index 913adca5..a8fb7723 100644
+--- a/p2p/rdma/rdma_endpoint.h
++++ b/p2p/rdma/rdma_endpoint.h
+@@ -69,6 +69,11 @@ class RDMAEndpoint {
+   }
+ 
+   // ── Memory registration ────────────────────────────────────────────────────
++  // Prepare the split-compression context for a user buffer. Does not register
++  // any MR.
++  void prepare_compress_ctx(void* const data, size_t const len,
++                            CompressCtx compress_ctx);
++
+   int uccl_regmr(void* const data, size_t const len, MRArray& mr_array,
+                  std::vector<MrCacheHandleRef>& cache_refs,
+                  CompressCtx compress_ctx = nullptr);
+diff --git a/p2p/tests/test_reg_compress_only.py b/p2p/tests/test_reg_compress_only.py
+new file mode 100644
+index 00000000..2732ec0e
+--- /dev/null
++++ b/p2p/tests/test_reg_compress_only.py
+@@ -0,0 +1,207 @@
++"""
++Regression test for Endpoint.reg_compress_only() (split_only compression).
++
++Rank 0 (writer):
++  - POSITIVE: registers a large bfloat16 tensor (>= the active compression
++    threshold) via reg_compress_only(), writes it with write_async(), and
++    waits for the receiver to confirm the decompressed values.
++  - NEGATIVE: registers a separate, smaller bfloat16 tensor (below the
++    threshold) via reg_compress_only(), then issues a synchronous write()
++    with it. This must be rejected outright rather than silently falling
++    back to an ordinary (uncompressed) RDMA write, since a compress_only
++    handle has no user-buffer MR/lkey to fall back to.
++
++Rank 1 (receiver):
++  - Advertises one destination buffer for the positive case and verifies the
++    decompressed tensor once the writer signals completion.
++
++This test does not inspect any private C++ state from Python (no binding
++exposes P2PMhandle internals for an arbitrary mr_id); it only checks the
++public return-value contracts of reg_compress_only()/write_async()/write().
++It does NOT prove that the user's buffer never reached ibv_reg_mr() -- that
++is verified separately via UCCL_P2P_LOG_LEVEL=INFO UCCL_DEBUG_SUBSYS=RDMA.
++
++Usage (single node, two local ranks):
++  UCCL_P2P_COMPRESS_STRATEGY=split_only \\
++  torchrun --nnodes=1 --nproc_per_node=2 tests/test_reg_compress_only.py
++"""
++
++from __future__ import annotations
++import os, sys, time
++import torch
++import torch.distributed as dist
++from uccl import p2p
++
++# Read the same env var the C++ side reads; do not hardcode 16 MiB.
++MIN_COMPRESS = int(os.environ.get("UCCL_P2P_MIN_COMPRESS_BYTES", 16 * 1024 * 1024))
++
++_BFLOAT16_ITEM_SIZE = torch.tensor(0, dtype=torch.bfloat16).element_size()
++
++
++def make_fill_tensor(n_bytes: int, value: float) -> torch.Tensor:
++    n_elems = max(1, (n_bytes + _BFLOAT16_ITEM_SIZE - 1) // _BFLOAT16_ITEM_SIZE)
++    return torch.full(
++        (n_elems,), value, dtype=torch.bfloat16, device="cuda"
++    ).contiguous()
++
++
++def gloo_send(value: int, dst: int) -> None:
++    dist.send(torch.tensor([value], dtype=torch.int32), dst=dst)
++
++
++def gloo_recv(src: int) -> int:
++    t = torch.zeros(1, dtype=torch.int32)
++    dist.recv(t, src=src)
++    return t.item()
++
++
++def main():
++    strategy = os.environ.get("UCCL_P2P_COMPRESS_STRATEGY", "")
++    if strategy not in ("split", "split_only"):
++        print(
++            f"[WARN] UCCL_P2P_COMPRESS_STRATEGY={strategy!r}; "
++            "set to 'split_only' for compression to activate"
++        )
++
++    dist.init_process_group(backend="gloo")
++    rank = dist.get_rank()
++    torch.cuda.set_device(0)
++
++    ep = p2p.Endpoint(local_gpu_idx=0)
++    local_meta = bytes(ep.get_metadata())
++
++    # Exchange endpoint metadata
++    meta_len = len(local_meta)
++    if rank == 0:
++        dist.send(torch.ByteTensor(list(local_meta)), dst=1)
++        remote_t = torch.zeros(meta_len, dtype=torch.uint8)
++        dist.recv(remote_t, src=1)
++    else:
++        remote_t = torch.zeros(meta_len, dtype=torch.uint8)
++        dist.recv(remote_t, src=0)
++        dist.send(torch.ByteTensor(list(local_meta)), dst=0)
++    remote_meta = bytes(remote_t.tolist())
++
++    if rank == 0:
++        ip, port, r_gpu = p2p.Endpoint.parse_metadata(remote_meta)
++        ok, conn_id = ep.connect(ip, r_gpu, remote_port=port)
++        assert ok, "connect failed"
++
++        # Receiver's destination FIFO metadata for the positive case.
++        blob_t = torch.zeros(64, dtype=torch.uint8)
++        dist.recv(blob_t, src=1)
++        fifo_blob = bytes(blob_t.numpy())
++
++        # --- POSITIVE CASE ---
++        big = make_fill_tensor(MIN_COMPRESS, 1.0)
++        assert big.nbytes >= MIN_COMPRESS
++        torch.cuda.synchronize()
++
++        ok, mr_id = ep.reg_compress_only(
++            big.data_ptr(), big.nbytes, p2p.FloatType.kBFloat16
++        )
++        assert ok, "reg_compress_only() failed for the large (positive-case) tensor"
++
++        ok, tid = ep.write_async(conn_id, mr_id, big.data_ptr(), big.nbytes, fifo_blob)
++        assert ok, "write_async() failed to post the compress_only positive-case write"
++
++        done = False
++        while not done:
++            ok, done = ep.poll_async(tid)
++            assert ok, "poll_async() reported failure for the positive-case transfer"
++
++        # poll_async() returns once the data WCs arrive; WriteReqMeta may
++        # still be in the NIC send queue. Sleep so the NIC has time to send
++        # it, same as test_engine_write_compress.py.
++        time.sleep(0.5)
++
++        gloo_send(0, dst=1)
++        result = gloo_recv(src=1)
++        if result != 0:
++            print("[Writer] receiver reported FAIL on positive case")
++            dist.destroy_process_group()
++            sys.exit(1)
++        print("[Writer] positive case confirmed OK")
++
++        # --- NEGATIVE CASE ---
++        # A SEPARATE, smaller compress_only handle -- do not reuse `mr_id`
++        # with a smaller size, since registered_addr/registered_len
++        # validation in endpoint_wrapper.h would reject that for the wrong
++        # reason (buffer mismatch) rather than the compression gate.
++        small_nbytes = max(_BFLOAT16_ITEM_SIZE, (MIN_COMPRESS // 2 // 8) * 2)
++        assert small_nbytes < MIN_COMPRESS, (
++            "UCCL_P2P_MIN_COMPRESS_BYTES is too small for the negative case; "
++            "pick a larger override"
++        )
++        small = make_fill_tensor(small_nbytes, 1.0)
++        assert small.nbytes < MIN_COMPRESS
++        torch.cuda.synchronize()
++
++        ok, small_mr_id = ep.reg_compress_only(
++            small.data_ptr(), small.nbytes, p2p.FloatType.kBFloat16
++        )
++        assert ok, "reg_compress_only() itself must still succeed below the threshold"
++
++        # Reuse the same already-advertised destination FIFO metadata: the
++        # compress_only rejection happens client-side, before the remote
++        # address/size are ever used on the wire.
++        ok = ep.write(conn_id, small_mr_id, small.data_ptr(), small.nbytes, fifo_blob)
++        assert not ok, (
++            "compress_only write below the compression threshold must be "
++            "rejected, not silently sent as an ordinary uncompressed RDMA write"
++        )
++        print("[Writer] negative case correctly rejected")
++
++        print("[Writer] all cases complete")
++
++    else:
++        ok, r_ip, r_gpu, conn_id = ep.accept()
++        assert ok, "accept failed"
++        print(f"[Receiver] accepted from {r_ip}")
++
++        dst = make_fill_tensor(MIN_COMPRESS, 0.0)
++        ok, mr_id = ep.reg(
++            dst.data_ptr(), dst.nbytes, floatType=p2p.FloatType.kBFloat16
++        )
++        assert ok
++
++        ok, fifo_blob = ep.advertise(mr_id, dst.data_ptr(), dst.nbytes)
++        assert ok and len(fifo_blob) == 64
++        dist.send(torch.ByteTensor(list(fifo_blob)), dst=0)
++
++        # Wait for writer's "data ready" signal, then allow time for the
++        # background thread to process WriteReqMeta and finish decompression.
++        gloo_recv(src=0)
++        time.sleep(0.5)
++        torch.cuda.synchronize()
++
++        if not torch.all(dst == 1.0):
++            bad = (dst != 1.0).nonzero(as_tuple=False)
++            idx = bad[0].item()
++            print(
++                f"[Receiver] FAIL: {len(bad)} mismatches, "
++                f"first at [{idx}] got={dst.flatten()[idx].item()}"
++            )
++            gloo_send(1, dst=0)
++            dist.destroy_process_group()
++            sys.exit(1)
++
++        print(
++            f"[Receiver] positive case OK -- {dst.nbytes // 1024 // 1024} MB all == 1.0"
++        )
++        gloo_send(0, dst=0)
++
++        # Nothing else to check: the negative case is rejected client-side on
++        # the writer and never reaches the wire.
++        print("[Receiver] all cases passed ✓")
++
++    dist.barrier()
++    dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except KeyboardInterrupt:
++        print("\nInterrupted, terminating…")
++        sys.exit(1)
+diff --git a/p2p/util/common.h b/p2p/util/common.h
+index 8c19926e..8aeb9b87 100644
+--- a/p2p/util/common.h
++++ b/p2p/util/common.h
+@@ -491,6 +491,8 @@ struct RDMASendRequest {
+   bool need_signaled;  // Whether to use IBV_SEND_SIGNALED flag
+   SendType send_type = SendType::Send;
+   CompressCtx compress_ctx;
++  // Set when the source handle has no user MR; must take the compression path.
++  bool compress_only = false;
+   // Constructor
+   RDMASendRequest(std::shared_ptr<RegMemBlock> local,
+                   std::shared_ptr<RemoteMemInfo> remote,
+-- 
+2.39.5 (Apple Git-154)
+
